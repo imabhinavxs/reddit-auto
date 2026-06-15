@@ -1,0 +1,8 @@
+.env
+credentials.json
+*.json
+!package.json
+seen_posts.txt
+.venv/
+__pycache__/
+*.pyc
