@@ -17,6 +17,7 @@ import gspread
 import requests
 from dotenv import load_dotenv
 from google.oauth2.service_account import Credentials
+from gspread.exceptions import APIError, WorksheetNotFound
 
 load_dotenv()
 
@@ -90,32 +91,89 @@ LISTING_PATTERNS = [
 ]
 
 
+def normalize_spreadsheet_id(raw: str) -> str:
+    value = raw.strip().strip('"').strip("'")
+    match = re.search(r"/spreadsheets/d/([a-zA-Z0-9-_]+)", value)
+    if match:
+        return match.group(1)
+    return value
+
+
+def load_service_account_info() -> dict:
+    json_inline = os.getenv("GOOGLE_SERVICE_ACCOUNT_JSON", "").strip()
+    creds_file = os.getenv("GOOGLE_CREDENTIALS_FILE", "credentials.json")
+
+    if json_inline:
+        try:
+            info = json.loads(json_inline)
+        except json.JSONDecodeError as exc:
+            raise ValueError(
+                "GOOGLE_SERVICE_ACCOUNT_JSON is not valid JSON. "
+                "Paste the full credentials.json contents into the GitHub secret."
+            ) from exc
+    else:
+        path = Path(creds_file)
+        if not path.is_file():
+            raise FileNotFoundError(
+                f"Google credentials not found at '{path}'. "
+                "Download the service account JSON key from Google Cloud and save it as "
+                "credentials.json, or set GOOGLE_SERVICE_ACCOUNT_JSON."
+            )
+        info = json.loads(path.read_text())
+
+    required = ("type", "project_id", "private_key", "client_email")
+    missing = [field for field in required if not info.get(field)]
+    if missing:
+        raise ValueError(
+            f"Service account JSON is missing required fields: {', '.join(missing)}"
+        )
+    return info
+
+
+def open_spreadsheet(client: gspread.Client, spreadsheet_id: str) -> gspread.Spreadsheet:
+    try:
+        return client.open_by_key(spreadsheet_id)
+    except APIError as exc:
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+        if status == 404:
+            raise ValueError(
+                f"Spreadsheet not found for ID '{spreadsheet_id}'. "
+                "Check that SPREADSHEET_ID is correct."
+            ) from exc
+        if status == 403:
+            service_email = load_service_account_info().get("client_email", "your service account")
+            raise ValueError(
+                f"Permission denied for spreadsheet '{spreadsheet_id}'. "
+                f"Share the private sheet with {service_email} as Editor."
+            ) from exc
+        raise
+    except Exception as exc:
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+        if status == 404:
+            raise ValueError(
+                f"Spreadsheet not found for ID '{spreadsheet_id}'. "
+                "Check that SPREADSHEET_ID is correct."
+            ) from exc
+        raise
+
+
 class SheetWriter:
     def __init__(self, spreadsheet_id: str) -> None:
         self.spreadsheet_id = spreadsheet_id
         self.client = self._build_client()
-        spreadsheet = self.client.open_by_key(spreadsheet_id)
-        self.listing_sheet = spreadsheet.worksheet("Listing")
-        self.seeking_sheet = spreadsheet.worksheet("Seeking")
+        spreadsheet = open_spreadsheet(self.client, spreadsheet_id)
+        try:
+            self.listing_sheet = spreadsheet.worksheet("Listing")
+            self.seeking_sheet = spreadsheet.worksheet("Seeking")
+        except WorksheetNotFound as exc:
+            raise ValueError(
+                "Spreadsheet must have tabs named exactly 'Listing' and 'Seeking'."
+            ) from exc
         self.seen_urls = self._load_seen_urls()
 
     def _build_client(self) -> gspread.Client:
-        json_inline = os.getenv("GOOGLE_SERVICE_ACCOUNT_JSON", "").strip()
-        creds_file = os.getenv("GOOGLE_CREDENTIALS_FILE", "credentials.json")
-
-        if json_inline:
-            info = json.loads(json_inline)
-            credentials = Credentials.from_service_account_info(info, scopes=SHEET_SCOPES)
-        else:
-            path = Path(creds_file)
-            if not path.is_file():
-                raise FileNotFoundError(
-                    f"Google credentials not found at '{path}'. "
-                    "Download the service account JSON key from Google Cloud and save it as "
-                    "credentials.json, or set GOOGLE_SERVICE_ACCOUNT_JSON."
-                )
-            credentials = Credentials.from_service_account_file(str(path), scopes=SHEET_SCOPES)
-
+        info = load_service_account_info()
+        credentials = Credentials.from_service_account_info(info, scopes=SHEET_SCOPES)
         return gspread.authorize(credentials)
 
     def _load_seen_urls(self) -> set[str]:
@@ -331,7 +389,7 @@ def poll_once(
 
 
 def build_sheet_writer() -> SheetWriter:
-    spreadsheet_id = os.getenv("SPREADSHEET_ID", "").strip()
+    spreadsheet_id = normalize_spreadsheet_id(os.getenv("SPREADSHEET_ID", ""))
     if not spreadsheet_id:
         raise ValueError(
             "SPREADSHEET_ID is not set. Add it to your .env file, for example:\n"
